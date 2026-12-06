@@ -22,7 +22,9 @@ const VIEW_PITCH := -45.0 # Replay start view: degrees below the horizon (steep 
 const VIEW_CLEARANCE := 10.0 # Replay start view: the camera stays this far (~53 m) above the tallest building
 ## Stops of every bus route per direction (software/recording route-stops, from the GTFS in datasets/)
 const ROUTE_STOPS_PATH := "res://assets/route_stops.json"
+const STOP_POLE_SCALE := Vector3(0.995521, 0.965445, 0.996033)
 const STOP_HIGHLIGHT_SCALE := Vector3(1.6, 1.0, 1.6) # Poles of the selected bus's line are thicker
+const UTC_OFFSET_REFRESH_SECONDS := 60.0
 const MISSED_FRAMES_KEPT := 3 # Replay: a bus absent from up to this many polls in a row (45 s) stays where it was
 const HIDDEN_RELEASE_DELAY := 0.5 # Seconds before a selected bus whose line was hidden is released (see _on_lines_hidden_changed)
 const FRAME_CHECK_WARMUP := 3.0 # First start: seconds before measuring the frame rate (shaders compile meanwhile)
@@ -36,9 +38,9 @@ const RABBITMQ_LISTENER_PATH := "res://RabbitMQListener.cs"
 var rmq_connection: Node = null # The RabbitMQ listener (RabbitMQListener.cs) while the live feed is on
 
 var bus_3D_scene = preload("res://bus_3D.tscn")
-var bus_stop = preload("res://bus_stop.tscn")
 
 var routes_subscribed = [41, 140, 45, 24, 121]
+var _subscribed_set := {} # int route_id -> true (O(1) membership in apply_bus_data)
 
 var buses := {} # vehicle id -> Bus3D
 var bus_container: Node3D
@@ -51,13 +53,19 @@ var settings_panel: SettingsPanelScript
 var quality: QualityScript
 var replay_entries: Array = []
 var _load_errors := PackedStringArray()
-var _geo_cache := {} # vehicle id -> [latitude, longitude, map position] of its last applied update
+var _geo_lat := {} # vehicle id -> last applied latitude (64-bit float)
+var _geo_lon := {} # vehicle id -> last applied longitude (64-bit float)
+var _geo_pos := {} # vehicle id -> last applied map Vector2
 var _missed_frames := {} # vehicle id -> consecutive replay frames the bus was absent from (up to MISSED_FRAMES_KEPT)
 var _view_framed := false
 var _route_stops = null # route_stops.json, loaded once: {"stops": {id: {name, lat, lon}}, "routes": {route: {name, directions}}}
-var _stops: Array[Dictionary] = [] # Spawned stops: {"node", "pole", "routes": {route: true}, "lines": {"route|direction": true}}
+var _stops: Array[Dictionary] = [] # {"pos": Vector3, "routes": {route: true}, "lines": {"route|direction": true}, "visible": bool, "highlighted": bool}
+var _stops_normal_mm: MultiMeshInstance3D = null
+var _stops_other_mm: MultiMeshInstance3D = null
 var _stop_materials := {} # "normal" / "other" -> StandardMaterial3D
 var _other_stops_shown := true # "Other stops" in the legend: the other lines' stops while a line is highlighted
+var _cached_utc_offset := 0
+var _utc_offset_checked_at := -INF
 var _map_chunks: Array = [] # The city's MeshInstance3D chunks
 var _ground: MapHeightsScript # The city's height grid
 var _hidden_routes := {} # route -> true: lines hidden in the Lines panel (their buses and stops)
@@ -231,7 +239,11 @@ func _sync_occupancy_panel() -> void:
 	if replay_mode:
 		occupancy_panel.set_time(replay_player.start_time + replay_player.get_display_time(), replay_player.utc_offset_seconds, true)
 	else:
-		occupancy_panel.set_time(Time.get_unix_time_from_system(), _system_utc_offset(), false)
+		var now_unix := Time.get_unix_time_from_system()
+		if now_unix - _utc_offset_checked_at >= UTC_OFFSET_REFRESH_SECONDS:
+			_cached_utc_offset = _system_utc_offset()
+			_utc_offset_checked_at = now_unix
+		occupancy_panel.set_time(now_unix, _cached_utc_offset, false)
 	var selected := _selected_bus()
 	var vehicle_id := String(selected.name) if selected != null else ""
 	if vehicle_id == occupancy_panel.vehicle_id:
@@ -298,11 +310,41 @@ static func _system_utc_offset() -> int:
 	var local_as_utc := Time.get_unix_time_from_datetime_dict(Time.get_datetime_dict_from_system())
 	return roundi((local_as_utc - Time.get_unix_time_from_system()) / 60.0) * 60
 
-## (Re)creates the stops of the subscribed routes, both directions, one pole per stop shared by its lines
+## Ensures the two instanced MultiMeshInstance3D batches (normal/highlighted and other/faded) exist under $BusStops
+func _ensure_stop_multimeshes() -> void:
+	if _stop_materials.is_empty():
+		for key in ["normal", "other"]:
+			var mat := StandardMaterial3D.new()
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			mat.disable_fog = true # Like the beacons, the stops stay visible beyond the view-distance haze
+			mat.albedo_color = Occupancy.screen_albedo(OccupancyPanelScript.STOP_COLOR if key == "normal" else OccupancyPanelScript.OTHER_STOP_COLOR)
+			_stop_materials[key] = mat
+	if _stops_normal_mm != null:
+		return
+	var pole_mesh := CylinderMesh.new()
+	pole_mesh.top_radius = 0.5
+	pole_mesh.bottom_radius = 0.5
+	pole_mesh.height = 200.0
+	pole_mesh.radial_segments = 8
+	pole_mesh.rings = 0
+	for spec in [["NormalStops", "normal"], ["OtherStops", "other"]]:
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = pole_mesh
+		var inst := MultiMeshInstance3D.new()
+		inst.name = spec[0]
+		inst.multimesh = mm
+		inst.material_override = _stop_materials[spec[1]]
+		inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF # A 200-unit (~1 km) pole: no shadow
+		$BusStops.add_child(inst)
+		if spec[1] == "normal":
+			_stops_normal_mm = inst
+		else:
+			_stops_other_mm = inst
+
+## (Re)creates the stops of the subscribed routes, both directions, one instanced pole per stop shared by its lines
 func spawn_bus_stops():
-	for child in $BusStops.get_children():
-		$BusStops.remove_child(child) # Frees the names at once (queue_free alone keeps them for a frame)
-		child.queue_free()
+	_ensure_stop_multimeshes()
 	_stops = []
 	var data = _load_route_stops()
 	var routes: Dictionary = data.get("routes", {})
@@ -324,13 +366,8 @@ func spawn_bus_stops():
 					var info = stop_table.get(stop_id)
 					if not info is Dictionary or not Occupancy.is_number(info.get("lat")) or not Occupancy.is_number(info.get("lon")):
 						continue
-					var node: Node3D = bus_stop.instantiate()
-					node.name = "Stop %s" % stop_id
-					node.get_child(0).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF # A 200-unit (~1 km) pole: no shadow
 					var real_stop_pos: Vector2 = map_interpolation.get_position_by_closest_triangulation(float(info["lat"]), float(info["lon"]))
-					node.position = Vector3(real_stop_pos[0], 0, real_stop_pos[1])
-					$BusStops.add_child(node)
-					stop = {"node": node, "pole": node.get_child(0), "routes": {}, "lines": {}}
+					stop = {"pos": Vector3(real_stop_pos[0], 0.0, real_stop_pos[1]), "routes": {}, "lines": {}, "visible": true, "highlighted": false}
 					by_id[stop_id] = stop
 					_stops.append(stop)
 				stop["routes"][route] = true
@@ -349,32 +386,45 @@ func _load_route_stops() -> Dictionary:
 ## Highlights the stops of the selected bus's line (its direction when known) and fades the others (or hides them:
 ## "Other stops" unchecked); hides the stops whose lines are all hidden in the Lines panel
 func _apply_stop_styles() -> void:
-	if _stop_materials.is_empty():
-		for key in ["normal", "other"]:
-			var mat := StandardMaterial3D.new()
-			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-			mat.disable_fog = true # Like the beacons, the stops stay visible beyond the view-distance haze
-			mat.albedo_color = Occupancy.screen_albedo(OccupancyPanelScript.STOP_COLOR if key == "normal" else OccupancyPanelScript.OTHER_STOP_COLOR)
-			_stop_materials[key] = mat
+	_ensure_stop_multimeshes()
 	var line := "%s|%d" % [_highlight_route, _highlight_direction]
-	var highlighted := PackedByteArray()
-	highlighted.resize(_stops.size())
 	_highlighted_stops = 0
 	for i in _stops.size():
 		var stop := _stops[i]
-		var node: Node3D = stop["node"]
-		node.visible = stop["routes"].keys().any(func(route): return not _hidden_routes.has(route))
-		if node.visible and _highlight_route != "" and (stop["lines"].has(line) if _highlight_direction >= 0 else stop["routes"].has(_highlight_route)):
-			highlighted[i] = 1
+		var shown := false
+		for route in stop["routes"]:
+			if not _hidden_routes.has(route):
+				shown = true
+				break
+		stop["visible"] = shown
+		var is_highlighted: bool = shown and _highlight_route != "" and (stop["lines"].has(line) if _highlight_direction >= 0 else stop["routes"].has(_highlight_route))
+		stop["highlighted"] = is_highlighted
+		if is_highlighted:
 			_highlighted_stops += 1
 	# Faded (or hidden) only while some stops are highlighted (a line without stop data leaves them as they are)
+	var normal_basis := Basis.from_scale(STOP_POLE_SCALE)
+	var highlight_basis := Basis.from_scale(STOP_POLE_SCALE * STOP_HIGHLIGHT_SCALE)
+	var normal_transforms: Array[Transform3D] = []
+	var other_transforms: Array[Transform3D] = []
 	for i in _stops.size():
-		var is_highlighted := highlighted[i] == 1
+		var stop := _stops[i]
+		if not stop["visible"]:
+			continue
+		var is_highlighted: bool = stop["highlighted"]
 		var other := _highlighted_stops > 0 and not is_highlighted
-		_stops[i]["pole"].material_override = _stop_materials["other" if other else "normal"]
-		_stops[i]["node"].scale = STOP_HIGHLIGHT_SCALE if is_highlighted else Vector3.ONE
 		if other and not _other_stops_shown:
-			_stops[i]["node"].visible = false
+			stop["visible"] = false
+			continue
+		if other:
+			other_transforms.append(Transform3D(normal_basis, stop["pos"]))
+		else:
+			normal_transforms.append(Transform3D(highlight_basis if is_highlighted else normal_basis, stop["pos"]))
+	_stops_normal_mm.multimesh.instance_count = normal_transforms.size()
+	for i in normal_transforms.size():
+		_stops_normal_mm.multimesh.set_instance_transform(i, normal_transforms[i])
+	_stops_other_mm.multimesh.instance_count = other_transforms.size()
+	for i in other_transforms.size():
+		_stops_other_mm.multimesh.set_instance_transform(i, other_transforms[i])
 
 ## Follows the selected bus's line and direction (they change at a terminus, or when a vehicle starts another route)
 func _sync_stop_highlight() -> void:
@@ -569,7 +619,7 @@ func apply_bus_data(bus_data: Array, snap := false, prune := false) -> void:
 		if not entity is Dictionary:
 			continue
 		var route_id = entity.get('vehicle.trip.route_id')
-		if route_id == null or not int(route_id) in routes_subscribed:
+		if route_id == null or not _subscribed_set.has(int(route_id)):
 			continue
 		var entity_id := OccupancyDataScript.vehicle_key(entity)
 		if entity_id == "" or not entity.has('vehicle.position.latitude') or not entity.has('vehicle.position.longitude'):
@@ -589,8 +639,7 @@ func apply_bus_data(bus_data: Array, snap := false, prune := false) -> void:
 			continue
 		# The feed often repeats a position: nothing to do then. A seek always places the bus, and
 		# a new bus has no cache entry (entries are removed with their bus)
-		var cached = _geo_cache.get(entity_id)
-		var same_place: bool = cached != null and cached[0] == latitude and cached[1] == longitude
+		var same_place: bool = _geo_lat.has(entity_id) and _geo_lat[entity_id] == latitude and _geo_lon[entity_id] == longitude
 		if same_place and not snap:
 			continue
 		var is_new := bus_3d == null
@@ -603,8 +652,10 @@ func apply_bus_data(bus_data: Array, snap := false, prune := false) -> void:
 			bus_3d.set_headlights(quality.values["headlights"])
 			buses[entity_id] = bus_3d
 			_update_bus_state(bus_3d, entity)
-		var real_pos: Vector2 = cached[2] if same_place else map_interpolation.get_position_by_closest_triangulation(latitude, longitude)
-		_geo_cache[entity_id] = [latitude, longitude, real_pos]
+		var real_pos: Vector2 = _geo_pos[entity_id] if same_place else map_interpolation.get_position_by_closest_triangulation(latitude, longitude)
+		_geo_lat[entity_id] = latitude
+		_geo_lon[entity_id] = longitude
+		_geo_pos[entity_id] = real_pos
 		# New buses appear directly at their position instead of flying in from the origin
 		bus_3d.on_update(Vector3(real_pos[0], 15, real_pos[1]), snap or is_new)
 		if (snap or is_new) and has_bearing:
@@ -642,7 +693,9 @@ func face_bearing(object: Bus3D, lat: float, long: float, bearing_degrees: float
 func remove_bus(vehicle_id: String) -> void:
 	var bus_3d: Bus3D = buses.get(vehicle_id)
 	buses.erase(vehicle_id)
-	_geo_cache.erase(vehicle_id)
+	_geo_lat.erase(vehicle_id)
+	_geo_lon.erase(vehicle_id)
+	_geo_pos.erase(vehicle_id)
 	_missed_frames.erase(vehicle_id)
 	if bus_3d == null or not is_instance_valid(bus_3d):
 		return
@@ -727,6 +780,9 @@ func _load_json_file(file_path: String) -> Variant:
 
 ## The subscribed routes changed (replay loaded, line added): their stops, and one button each in the Lines panel
 func routes_updated():
+	_subscribed_set = {}
+	for route_id in routes_subscribed:
+		_subscribed_set[int(route_id)] = true
 	spawn_bus_stops()
 	# Line buttons for the subscribed routes, named after route_stops.json
 	var routes := PackedStringArray()
@@ -892,14 +948,14 @@ func _check_selection_and_lines(first_bus: Bus3D) -> void:
 	if _highlighted_stops > 0:
 		layers["other_stops_offered"] = other_check.visible
 		other_check.button_pressed = false
-		layers["other_stops_off"] = _lines_consistent() and _stops.all(func(stop): return stop["node"].visible == (stop["node"].scale == STOP_HIGHLIGHT_SCALE))
+		layers["other_stops_off"] = _lines_consistent() and _stops.all(func(stop): return stop["visible"] == stop["highlighted"])
 		camera.reset_camera()
 		await get_tree().process_frame
-		layers["other_stops_need_a_line"] = not other_check.visible and _lines_consistent() and _stops.all(func(stop): return stop["node"].visible)
+		layers["other_stops_need_a_line"] = not other_check.visible and _lines_consistent() and _stops.all(func(stop): return stop["visible"])
 		camera.select_object(first_bus)
 		await get_tree().process_frame
 		other_check.button_pressed = true
-		layers["other_stops_on"] = _lines_consistent() and _stops.filter(func(stop): return stop["node"].visible).size() > _highlighted_stops
+		layers["other_stops_on"] = _lines_consistent() and _stops.filter(func(stop): return stop["visible"]).size() > _highlighted_stops
 	_selftest_checks["layers"] = layers
 	_selftest_checks["layers_ok"] = layers.values().all(func(ok): return ok)
 
@@ -1056,10 +1112,16 @@ func _lines_consistent() -> bool:
 		var hidden: bool = _hidden_routes.has(bus_3d.route_id)
 		if bus_3d.visible == hidden or (bus_3d.body.collision_layer == 0) != hidden:
 			return false
+	var visible_stops := 0
 	for stop in _stops:
 		var line_shown: bool = stop["routes"].keys().any(func(stop_route): return not _hidden_routes.has(stop_route))
-		var other_hidden: bool = not _other_stops_shown and _highlighted_stops > 0 and stop["node"].scale != STOP_HIGHLIGHT_SCALE
-		if stop["node"].visible != (line_shown and not other_hidden):
+		var other_hidden: bool = not _other_stops_shown and _highlighted_stops > 0 and not stop["highlighted"]
+		if stop["visible"] != (line_shown and not other_hidden):
+			return false
+		if stop["visible"]:
+			visible_stops += 1
+	if _stops_normal_mm != null and _stops_other_mm != null:
+		if _stops_normal_mm.multimesh.instance_count + _stops_other_mm.multimesh.instance_count != visible_stops:
 			return false
 	return true
 
@@ -1071,7 +1133,7 @@ func _highlights_line(bus_3d: Bus3D) -> bool:
 	var line := "%s|%d" % [bus_3d.route_id, bus_3d.direction_id]
 	for stop in _stops:
 		var on_line: bool = stop["lines"].has(line) if bus_3d.direction_id >= 0 else stop["routes"].has(bus_3d.route_id)
-		if (stop["node"].scale == STOP_HIGHLIGHT_SCALE) != (on_line and stop["node"].visible):
+		if stop["highlighted"] != (on_line and stop["visible"]):
 			return false
 	return true
 

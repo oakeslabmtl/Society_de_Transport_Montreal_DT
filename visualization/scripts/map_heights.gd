@@ -42,22 +42,48 @@ func height_at(world: Vector3) -> float:
 		return NAN
 	var fx := gx - x0
 	var fz := gz - z0
-	var corner_codes := PackedInt32Array()
-	var weights := PackedFloat32Array()
-	var nearest := -1
-	for corner in 4:
-		corner_codes.append(codes.decode_u16(2 * ((z0 + corner / 2) * width + x0 + corner % 2)))
-		weights.append((fx if corner % 2 else 1.0 - fx) * (fz if corner / 2 else 1.0 - fz))
-		if corner_codes[corner] > 0 and weights[corner] > 0.0 and (nearest < 0 or weights[corner] > weights[nearest]):
-			nearest = corner
-	if nearest < 0:
+	var ifx := 1.0 - fx
+	var ifz := 1.0 - fz
+	var row0 := z0 * width + x0
+	var row1 := row0 + width
+	var c0 := codes.decode_u16(2 * row0)
+	var c1 := codes.decode_u16(2 * (row0 + 1))
+	var c2 := codes.decode_u16(2 * row1)
+	var c3 := codes.decode_u16(2 * (row1 + 1))
+	var w0 := ifx * ifz
+	var w1 := fx * ifz
+	var w2 := ifx * fz
+	var w3 := fx * fz
+	var nearest_code := 0
+	var nearest_w := 0.0
+	if c0 > 0 and w0 > nearest_w:
+		nearest_code = c0
+		nearest_w = w0
+	if c1 > 0 and w1 > nearest_w:
+		nearest_code = c1
+		nearest_w = w1
+	if c2 > 0 and w2 > nearest_w:
+		nearest_code = c2
+		nearest_w = w2
+	if c3 > 0 and w3 > nearest_w:
+		nearest_code = c3
+		nearest_w = w3
+	if nearest_code == 0:
 		return NAN
 	var sum := 0.0
 	var weight := 0.0
-	for corner in 4:
-		if corner_codes[corner] > 0 and absi(corner_codes[corner] - corner_codes[nearest]) <= _band:
-			sum += corner_codes[corner] * weights[corner]
-			weight += weights[corner]
+	if c0 > 0 and absi(c0 - nearest_code) <= _band:
+		sum += c0 * w0
+		weight += w0
+	if c1 > 0 and absi(c1 - nearest_code) <= _band:
+		sum += c1 * w1
+		weight += w1
+	if c2 > 0 and absi(c2 - nearest_code) <= _band:
+		sum += c2 * w2
+		weight += w2
+	if c3 > 0 and absi(c3 - nearest_code) <= _band:
+		sum += c3 * w3
+		weight += w3
 	return (_to_world * Vector3(p.x, height_min + (sum / weight - 1.0) * height_step, p.z)).y
 
 ## A collision shape of the ground, for the clicks (rays from the camera): to add under the map model's node

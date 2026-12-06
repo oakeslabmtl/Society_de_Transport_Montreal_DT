@@ -185,6 +185,7 @@ cython_debug/
 # Separate environment for `python software/recording forecast` (Timestral + PyTorch, see the README)
 /.venv-forecast/
 
-# Personal documents and Godot's .csproj backups
+# Personal documents and Godot's .csproj backups / temp scene saves
 /*.docx
 *.csproj.old*
+*.tmp

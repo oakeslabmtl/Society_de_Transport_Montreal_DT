@@ -20,6 +20,8 @@ public partial class RabbitMQListener : Node
 		RequestedConnectionTimeout = TimeSpan.FromSeconds(3),
 		SocketReadTimeout = TimeSpan.FromSeconds(3),
 		SocketWriteTimeout = TimeSpan.FromSeconds(3),
+		AutomaticRecoveryEnabled = true,
+		NetworkRecoveryInterval = TimeSpan.FromSeconds(5),
 	};
 	private IConnection connection;
 	private IModel channel;
@@ -78,7 +80,7 @@ public partial class RabbitMQListener : Node
 
 		consumer.Received += (model, ea) => {
 			var body = ea.Body.ToArray();
-			var message = Encoding.ASCII.GetString(body);
+			var message = Encoding.UTF8.GetString(body);
 			messages.Enqueue(message);
 		};
 

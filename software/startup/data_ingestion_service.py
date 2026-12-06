@@ -1,25 +1,34 @@
-import traceback
 import logging
+import sys
 import time
+import traceback
+import requests
 from config.config import config_logger, load_config
+from communication import protocol
 from communication.rpc_server import RPCServer
-from communication.mongodb import MongoDB
-from communication.protocol import ROUTING_KEY_STM_TELEMETRY_VALIDATION, ROUTING_KEY_STM_BUS_ROUTE_UPDATES, STM_API_URL, STM_API_HEADER, EXECUTION_INTERVAL
+from communication.protocol import (
+    EXECUTION_INTERVAL,
+    ROUTING_KEY_STM_BUS_ROUTE_UPDATES,
+    ROUTING_KEY_STM_TELEMETRY_VALIDATION,
+    STM_API_URL,
+)
 from communication.stm_api import fetch_feed, extract_timestamp, filter_vehicle_entities, flatten_entities
 from communication.api_key import redact_key
 
 config_logger("config/logging.conf")
 
-def to_queue_format(_bytes) -> dict:
 
+def to_queue_format(_bytes) -> dict:
     return {
         "source": "stm_api_bus_routes_update",
         "time": time.time_ns(),
         "data": _bytes
     }
 
+
 def flatten_response(data:list[dict]) -> list[dict]:
     return flatten_entities(data)
+
 
 class DataIngestionService(RPCServer):
 
@@ -30,26 +39,23 @@ class DataIngestionService(RPCServer):
             self.logger.error("RabbitMQ config value is empty, reverting to default configs.")
             rabbitmq_config = default_config['rabbitmq']
 
-        if mongodb_config is None:
-            self.logger.error("MongoDB config value is empty, reverting to default configs.")
-            mongodb_config = default_config["mongodb"]
-
-        self.mongodb_client = MongoDB(**mongodb_config)
+        self.session = requests.Session()
         self.url = STM_API_URL if not url else url
-        self.headers = STM_API_HEADER if not headers else headers
+        self.headers = protocol.stm_api_header() if not headers else headers
         super().__init__(**rabbitmq_config)
         self.setup()
 
 
     def setup(self):
         self.connect_to_server()
-        self.declare_local_queue(routing_key=ROUTING_KEY_STM_BUS_ROUTE_UPDATES)
-        self.declare_local_queue(routing_key=ROUTING_KEY_STM_TELEMETRY_VALIDATION)
         self.logger.info("RoutingService setup complete.")
 
 
     def cleanup(self):
         self.logger.info("RabbitMQ connection cleaning up.")
+        session = getattr(self, "session", None)
+        if session is not None:
+            session.close()
         self.close()
 
 
@@ -58,7 +64,13 @@ class DataIngestionService(RPCServer):
 
 
     def fetch_bus_route_data(self):
-        return fetch_feed(self.url, self.headers)
+        return fetch_feed(
+            self.url,
+            self.headers,
+            timeout=min(10.0, EXECUTION_INTERVAL),
+            check_status=True,
+            session=getattr(self, "session", None),
+        )
 
 
     def process_response(self, feed, route_ids:list[int]=None, sort:bool=True, flatten:bool=True) -> list[dict]:
@@ -90,11 +102,13 @@ class DataIngestionService(RPCServer):
                 start = time.time()
                 data = self.process_response(self.fetch_bus_route_data(), route_ids)
 
-                # Publish to Telemetry Validation
-                self.logger.debug(f"Message: {data}")
-                self.logger.debug(f"Published to queues: [{ROUTING_KEY_STM_TELEMETRY_VALIDATION}, {ROUTING_KEY_STM_BUS_ROUTE_UPDATES}]")
-                self.send_message(ROUTING_KEY_STM_TELEMETRY_VALIDATION, to_queue_format(data))
-                self.send_message(ROUTING_KEY_STM_BUS_ROUTE_UPDATES, to_queue_format(data))
+                # Publish the same timestamped snapshot to Telemetry Validation and Visualization
+                message = to_queue_format(data)
+                if self.logger.isEnabledFor(logging.DEBUG):
+                    self.logger.debug(f"Message: {data}")
+                    self.logger.debug(f"Published to queues: [{ROUTING_KEY_STM_TELEMETRY_VALIDATION}, {ROUTING_KEY_STM_BUS_ROUTE_UPDATES}]")
+                self.send_message(ROUTING_KEY_STM_TELEMETRY_VALIDATION, message)
+                self.send_message(ROUTING_KEY_STM_BUS_ROUTE_UPDATES, message)
 
                 self.logger.info("Waiting for next execution cycle ...")
                 elapsed = time.time() - start
@@ -119,13 +133,13 @@ class DataIngestionService(RPCServer):
             try:
                 self.fetch_and_update_route(execution_interval, route_ids)
             except KeyboardInterrupt:
-                exit(0)
+                sys.exit(0)
 
             except Exception as e:
                 # e.g. requests.exceptions.InvalidHeader quotes the rejected apiKey header value
                 self.logger.error(redact_key(f"The following exception occurred: {e}"))
                 traceback.print_tb(e.__traceback__)
-                exit(0)
+                sys.exit(1)
 
 
 if __name__ == '__main__':

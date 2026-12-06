@@ -84,7 +84,7 @@ python -m startup.start_data_ingestion_service "121, 45, 41"
 - Follow the steps to launch the [`Telemetry-Validation-Service`](services/Telemetry-Validation-Service.ipynb) first;
 - Once sure that the `Telemetry-Validation-Service` service is running, then navigate to [`Notification-Service.ipynb`](services/Notification-Service.ipynb) notebook;
 - Run the cells on the notebook;
-- The notebook's first code cell writes `services/configs/notification_service.conf`, which git ignores. After running it, put your SMTP `sender`, `password` and `receiver` in that file, not in the notebook: the notebook is tracked by git. Running that cell again overwrites the file.
+- The notebook's first code cell creates `services/configs/notification_service.conf` if it does not exist yet (git ignores it). After running it, put your SMTP `sender`, `password` and `receiver` in that file, not in the notebook: the notebook is tracked by git. Running that cell again leaves an existing file untouched.
 
 
 ## Run Visualization Service
