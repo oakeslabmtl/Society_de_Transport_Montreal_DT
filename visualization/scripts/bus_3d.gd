@@ -32,15 +32,24 @@ var _ghost_t := 0.0 # The ghost's way from the bus to estimated_position (0 to 1
 # Replay speed multiplier (1.0 in live mode), scales the smoothing so buses keep up with fast playback
 static var playback_speed := 1.0
 static var ground: MapHeights = null # The city's height grid (main.gd): the buses stand on it
+# All unselected buses share one material + outline pass; only the selected bus swaps to _selected_material
+static var _default_material: StandardMaterial3D = null
+static var _selected_material: StandardMaterial3D = null
 
 func _ready() -> void:
-	var outline = bus_mesh.get_surface_override_material(0).next_pass.get_shader_parameter("outline_color")
+	if _default_material == null:
+		_default_material = bus_mesh.get_surface_override_material(0)
+		_selected_material = _default_material.duplicate()
+		if _default_material.next_pass != null:
+			_selected_material.next_pass = _default_material.next_pass.duplicate()
+	var outline = _default_material.next_pass.get_shader_parameter("outline_color")
 	original_outline_color = outline if outline is Color else DEFAULT_OUTLINE
 	# The beacon and the ghost are markers: their shadows would streak across the city
 	$marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	ghost_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# The selected bus's outline has the color of its chart; the outline shader is unshaded: undo the tonemapping
 	outline_color = Occupancy.screen_albedo(Occupancy.SELECTED_COLOR)
+	bus_mesh.set_surface_override_material(0, _selected_material if selected else _default_material)
 	_collision_layer = body.collision_layer
 	if occupancy_status == -2:
 		set_occupancy(Occupancy.NO_DATA)
@@ -115,15 +124,12 @@ func ground_y(point: Vector3) -> float:
 
 func _on_selected():
 	selected = true
-	var mat = bus_mesh.get_surface_override_material(0).next_pass
-	# Change material or highlight the object (the outline is also thicker)
-	if mat:
-		mat.set_shader_parameter("outline_color", outline_color)
-		mat.set_shader_parameter("outline_width", 2)
+	if _selected_material != null and _selected_material.next_pass != null:
+		_selected_material.next_pass.set_shader_parameter("outline_color", outline_color)
+		_selected_material.next_pass.set_shader_parameter("outline_width", 2)
+		bus_mesh.set_surface_override_material(0, _selected_material)
 
 func _on_unselected():
 	selected = false
-	var mat = bus_mesh.get_surface_override_material(0).next_pass
-	if mat:
-		mat.set_shader_parameter("outline_color", original_outline_color)
-		mat.set_shader_parameter("outline_width", 1)
+	if _default_material != null:
+		bus_mesh.set_surface_override_material(0, _default_material)

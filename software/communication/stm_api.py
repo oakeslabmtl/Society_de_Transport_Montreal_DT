@@ -14,9 +14,9 @@ def _logger() -> logging.Logger:
     return logging.getLogger("StmApi")
 
 
-def fetch_feed(url:str, headers:dict, timeout:float=None, check_status:bool=False) -> FeedMessage:
+def fetch_feed(url:str, headers:dict, timeout:float=None, check_status:bool=False, session:requests.Session=None) -> FeedMessage:
     feed = FeedMessage()
-    response = requests.get(url, headers=headers, timeout=timeout)
+    response = (session or requests).get(url, headers=headers, timeout=timeout)
     if check_status:
         response.raise_for_status()
     feed.ParseFromString(response.content)
@@ -36,13 +36,16 @@ def filter_vehicle_entities(feed:FeedMessage, route_ids:list[int]=None, sort:boo
     data = []
     # Convert to dictionary from the original protobuf feed (an empty feed has no 'entity' key)
     feed_dict = protobuf_to_dict(feed)
+    wanted = set(route_ids) if route_ids else None
+    debug_enabled = _logger().isEnabledFor(logging.DEBUG)
 
     for entity in feed_dict.get('entity', []):
         if 'vehicle' in entity and 'trip' in entity['vehicle'] and 'route_id' in entity['vehicle']['trip']:
-            _logger().debug(f"Retrieved entity: {entity}")
+            if debug_enabled:
+                _logger().debug(f"Retrieved entity: {entity}")
 
             route_id = int(entity['vehicle']['trip']['route_id'])
-            if (not route_ids) or (route_id in route_ids):
+            if wanted is None or route_id in wanted:
                 data.append(entity)
     if sort:
         data.sort(key=extract_timestamp, reverse=True)

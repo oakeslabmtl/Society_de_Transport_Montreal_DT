@@ -304,13 +304,15 @@ def location_features(plan:ForecastPlan, tg:TripGrid) -> LocationFeatures:
     projected = np.full((n, points), np.nan)
     station = np.zeros((n, points))
     cumulative = [None if s is None else np.concatenate([[0], np.cumsum(s)]) for s in tg.stations]
+    known_seq = np.isfinite(tg.seq)
+    known_stop = tg.stop >= 0
     for j in range(n):
         row, origin = fv[j], fo[j]
         if position[j]:
-            rate = _progress_rate(tg.trip[row], tg.seq[row], np.isfinite(tg.seq[row]), origin, window, minimum)
+            rate = _progress_rate(tg.trip[row], tg.seq[row], known_seq[row], origin, window, minimum)
             projected[j] = seq_o[j] + rate * steps
         if placed[j]:
-            rate = _progress_rate(tg.trip[row], tg.stop[row], tg.stop[row] >= 0, origin, window, minimum)
+            rate = _progress_rate(tg.trip[row], tg.stop[row], known_stop[row], origin, window, minimum)
             stations = cumulative[group_o[j]]
             reach = np.minimum(np.floor(place_o[j] + rate * steps), len(stations) - 2).astype(np.int64)
             station[j] = (stations[reach + 1] - stations[place_o[j]]) > 0
@@ -350,8 +352,16 @@ class StatusLogit:
         self.direction = [FEATURE_NAMES.index(name) for name in DIRECTION_FEATURES]
         self.size = 2 * classes + len(self.change) + len(self.direction)
         self.penalized = np.arange(self.size) >= 2 * classes
-        fits = rank.size * classes * self.size * 8 <= self.DESIGN_BUDGET
-        self._design = self.design(rank, x) if fits else None       # else built block by block at each use
+        self._r_int = rank.astype(np.int64)
+        r_idx = np.arange(classes, dtype=np.float64)[:, None]
+        c_idx = np.arange(classes, dtype=np.float64)[None, :]
+        self._d = c_idx - r_idx
+        self._a = np.abs(self._d)
+        self._j = (self._a >= 2).astype(np.float64)
+        row_bytes = (len(self.change) + len(self.direction)) * 8
+        fits = self.DESIGN_BUDGET > 0 and rank.size * row_bytes <= self.DESIGN_BUDGET
+        self._design = (np.ascontiguousarray(x[:, self.change], dtype=np.float64),
+                        np.ascontiguousarray(x[:, self.direction], dtype=np.float64)) if fits else None
 
     def design(self, rank:np.ndarray, x:np.ndarray) -> np.ndarray:
         """(rows,) ranks at the forecast time and (rows, features) -> (rows, classes, parameters)."""
@@ -374,30 +384,108 @@ class StatusLogit:
                 column += 1
         return out
 
-    def _rows(self, index) -> np.ndarray:
-        """The design of the rows `index` (a slice or row numbers)."""
-        return self._design[index] if self._design is not None else self.design(self.rank[index], self.x[index])
+    def _features(self, index) -> tuple[np.ndarray, np.ndarray]:
+        """(x_change, x_direction) for the rows `index` (a slice or row numbers)."""
+        if self._design is not None:
+            return self._design[0][index], self._design[1][index]
+        sub = self.x[index]
+        return sub[:, self.change], sub[:, self.direction]
+
+    def _utilities(self, r_int:np.ndarray, x_chg:np.ndarray, x_dir:np.ndarray, theta:np.ndarray) -> np.ndarray:
+        """(rows, classes) utilities from the compact 2D features (identical to design @ theta)."""
+        c, f_chg = self.classes, len(self.change)
+        alpha = theta[:c - 1]
+        gamma = theta[c - 1:2 * c - 1]
+        jump = theta[2 * c - 1]
+        beta = theta[2 * c:2 * c + f_chg]
+        delta = theta[2 * c + f_chg:]
+        s_chg = gamma[r_int] + x_chg @ beta
+        s_dir = x_dir @ delta
+        u = self._a[r_int] * s_chg[:, None] + self._d[r_int] * s_dir[:, None] + jump * self._j[r_int]
+        if c > 1:
+            u[:, 1:] += alpha
+        return u
 
     def _evaluate(self, theta:np.ndarray, ranges:list, reg:np.ndarray, n:float, derivatives:bool):
         """Objective at theta and, with `derivatives`, its gradient and Hessian, over the weighted rows of `ranges`."""
-        p = self.size
+        c, f_chg, p = self.classes, len(self.change), self.size
+        idx_a = slice(0, c - 1)
+        idx_g = slice(c - 1, 2 * c - 1)
+        j_idx = 2 * c - 1
+        idx_b = slice(2 * c, 2 * c + f_chg)
+        idx_d = slice(2 * c + f_chg, p)
         value, grad, hess = 0.0, np.zeros(p), np.zeros((p, p))
         for begin, end in ranges:
             for start in range(begin, end, CHUNK):
                 rows = slice(start, min(start + CHUNK, end))
-                design, target, weight = self._rows(rows), self.y[rows], self.weight[rows]
-                picked = np.arange(target.size), target
-                u = design @ theta
+                w = self.weight[rows]
+                nz = w > 0
+                if not nz.any():
+                    continue
+                x_chg, x_dir = self._features(rows)
+                r_int, target = self._r_int[rows], self.y[rows]
+                if not nz.all():
+                    r_int, target, w, x_chg, x_dir = r_int[nz], target[nz], w[nz], x_chg[nz], x_dir[nz]
+                u = self._utilities(r_int, x_chg, x_dir, theta)
                 top = u.max(axis=1)
                 exp = np.exp(u - top[:, None])
                 total = exp.sum(axis=1)
-                value += float(weight @ (top + np.log(total) - u[picked]))
+                picked = (np.arange(target.size), target)
+                value += float(w @ (top + np.log(total) - u[picked]))
                 if derivatives:
                     prob = exp / total[:, None]
-                    mean = np.einsum("nc,ncp->np", prob, design)
-                    grad += weight @ (mean - design[picked])
-                    flat = (design * np.sqrt(prob * weight[:, None])[:, :, None]).reshape(-1, p)
-                    hess += flat.T @ flat - (mean * weight[:, None]).T @ mean      # weighted covariances under prob
+                    wp = w[:, None] * prob
+                    wq = wp.copy()
+                    wq[picked] -= w
+                    a, d, j = self._a[r_int], self._d[r_int], self._j[r_int]
+
+                    grad[idx_a] += wq[:, 1:].sum(axis=0)
+                    res_a = (wq * a).sum(axis=1)
+                    res_d = (wq * d).sum(axis=1)
+                    res_j = (wq * j).sum(axis=1)
+                    grad[idx_g] += np.bincount(r_int, weights=res_a, minlength=c)
+                    grad[j_idx] += float(res_j.sum())
+                    grad[idx_b] += x_chg.T @ res_a
+                    grad[idx_d] += x_dir.T @ res_d
+
+                    mean_a = (prob * a).sum(axis=1)
+                    mean_d = (prob * d).sum(axis=1)
+                    mean_j = (prob * j).sum(axis=1)
+                    da = a - mean_a[:, None]
+                    dd = d - mean_d[:, None]
+                    dj = j - mean_j[:, None]
+
+                    wp_1 = wp[:, 1:]
+                    hess[idx_a, idx_a] += np.diag(wp_1.sum(axis=0)) - wp_1.T @ prob[:, 1:]
+                    wp_da, wp_dd, wp_dj = wp_1 * da[:, 1:], wp_1 * dd[:, 1:], wp_1 * dj[:, 1:]
+                    hess[idx_a, j_idx] += wp_dj.sum(axis=0)
+                    hess[idx_a, idx_b] += wp_da.T @ x_chg
+                    hess[idx_a, idx_d] += wp_dd.T @ x_dir
+
+                    w_aa = (wp * da * da).sum(axis=1)
+                    w_ad = (wp * da * dd).sum(axis=1)
+                    w_aj = (wp * da * dj).sum(axis=1)
+                    w_dd = (wp * dd * dd).sum(axis=1)
+                    w_dj = (wp * dd * dj).sum(axis=1)
+                    w_jj = float((wp * dj * dj).sum())
+
+                    hess[idx_g, idx_g] += np.diag(np.bincount(r_int, weights=w_aa, minlength=c))
+                    hess[idx_g, j_idx] += np.bincount(r_int, weights=w_aj, minlength=c)
+                    for lvl in range(c):
+                        mask = r_int == lvl
+                        if mask.any():
+                            g_col = c - 1 + lvl
+                            hess[idx_a, g_col] += wp_da[mask].sum(axis=0)
+                            hess[g_col, idx_b] += w_aa[mask] @ x_chg[mask]
+                            hess[g_col, idx_d] += w_ad[mask] @ x_dir[mask]
+                    hess[j_idx, j_idx] += w_jj
+                    hess[j_idx, idx_b] += w_aj @ x_chg
+                    hess[j_idx, idx_d] += w_dj @ x_dir
+                    hess[idx_b, idx_b] += x_chg.T @ (w_aa[:, None] * x_chg)
+                    hess[idx_b, idx_d] += x_chg.T @ (w_ad[:, None] * x_dir)
+                    hess[idx_d, idx_d] += x_dir.T @ (w_dd[:, None] * x_dir)
+        if derivatives:
+            hess = np.triu(hess) + np.triu(hess, 1).T
         value = value / n + 0.5 * float(reg @ (theta * theta))
         return value, grad / n + reg * theta, hess / n + np.diag(reg)
 
@@ -428,7 +516,8 @@ class StatusLogit:
         return theta
 
     def proba(self, rows:np.ndarray, theta:np.ndarray) -> np.ndarray:
-        return _softmax(self._rows(rows) @ theta)
+        x_chg, x_dir = self._features(rows)
+        return _softmax(self._utilities(self._r_int[rows], x_chg, x_dir, theta))
 
     def coefficients(self, theta:np.ndarray) -> dict:
         """The fitted parameters by name, for the replay (rounded)."""

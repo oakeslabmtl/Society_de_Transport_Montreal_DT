@@ -50,13 +50,15 @@ def stm_fetcher(route_ids:list[int], timeout:float) -> tuple[Fetcher, str]:
     if not os.environ.get("STM_API_KEY", "").strip():
         raise RecordingError(MISSING_KEY)
     try:
-        from communication.protocol import STM_API_URL, STM_API_HEADER
+        from communication.protocol import STM_API_URL, stm_api_header
+        headers = stm_api_header()
     except KeyError:
         raise RecordingError(MISSING_KEY)
     from communication import stm_api
+    session = requests.Session()
 
     def fetch():
-        feed = stm_api.fetch_feed(STM_API_URL, STM_API_HEADER, timeout=timeout, check_status=True)
+        feed = stm_api.fetch_feed(STM_API_URL, headers, timeout=timeout, check_status=True, session=session)
         entities = stm_api.flatten_entities(stm_api.filter_vehicle_entities(feed, route_ids))
         return (feed.header.timestamp if feed.header.HasField("timestamp") else None), entities
 

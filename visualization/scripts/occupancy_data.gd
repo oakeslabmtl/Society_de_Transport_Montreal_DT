@@ -103,7 +103,7 @@ func record_live(entities: Array, now_unix: float) -> void:
 		var first := times.bsearch(cutoff)
 		if first >= times.size():
 			_history.erase(vehicle_id)
-		elif first > 0:
+		elif first >= 32:
 			history["times"] = times.slice(first)
 			history["statuses"] = statuses.slice(first)
 

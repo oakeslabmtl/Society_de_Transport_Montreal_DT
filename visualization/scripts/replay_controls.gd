@@ -35,6 +35,9 @@ var _dragging := false
 var _pending_seek := -1.0 # Timeline value to seek to while dragging (applied once per frame)
 var _clock_widths := Vector2.ZERO # Of TIME_SAMPLE and SHORT_TIME_SAMPLE
 var _short_clock := false
+var _last_disp_sec := -1
+var _last_dur_sec := -1
+var _last_short_clock := false
 
 func _init() -> void:
 	name = "ReplayControls"
@@ -212,6 +215,7 @@ func _relayout() -> void:
 	if _short_clock:
 		_time_label.custom_minimum_size.x = _clock_widths.y
 	if player != null:
+		_last_disp_sec = -1
 		_update_time_label()
 	# Re-anchor after content changes so the bar keeps hugging the bottom edge
 	_bar.reset_size()
@@ -228,10 +232,18 @@ func _select_path(path: String) -> void:
 		_replay_list.select(index)
 
 func _update_time_label() -> void:
+	var disp := player.get_display_time()
+	var disp_sec := int(floor(disp))
+	var dur_sec := int(floor(player.duration))
+	if disp_sec == _last_disp_sec and dur_sec == _last_dur_sec and _short_clock == _last_short_clock:
+		return
+	_last_disp_sec = disp_sec
+	_last_dur_sec = dur_sec
+	_last_short_clock = _short_clock
 	var clock: String = player.get_clock_text()
 	if _short_clock and clock.length() > 8:
 		clock = clock.right(8) # The time of day
-	_time_label.text = "%s · %s / %s" % [clock, ReplayPlayer.format_mmss(player.get_display_time()), ReplayPlayer.format_mmss(player.duration)]
+	_time_label.text = "%s · %s / %s" % [clock, ReplayPlayer.format_mmss(disp), ReplayPlayer.format_mmss(player.duration)]
 
 func _refresh_buttons() -> void:
 	var has_replay: bool = player != null and player.has_frames()
@@ -258,6 +270,7 @@ func _on_replay_loaded(_meta: Dictionary) -> void:
 	_select_path(player.loaded_path)
 	show_message("")
 	_refresh_buttons()
+	_last_disp_sec = -1
 	_update_time_label()
 
 func _on_replay_list_selected(index: int) -> void:

@@ -20,11 +20,6 @@ config/features=PackedStringArray("4.7", "C#", "Forward Plus")
 boot_splash/show_image=false
 config/icon="res://assets/logo.png"
 
-[autoload]
-
-Utils="*res://autoload/utils.gd"
-SignalManager="*res://autoload/SignalManager.gd"
-
 [dotnet]
 
 project/assembly_name="Below MTL"

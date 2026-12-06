@@ -274,6 +274,34 @@ class StatusLogitTest(unittest.TestCase):
             np.testing.assert_allclose(model.fit([(0, 30), (30, 60)], 0.01), theta, atol=1e-8)
             np.testing.assert_allclose(model.proba(np.arange(60), theta), self.model().proba(np.arange(60), theta))
 
+    def test_factored_evaluate_and_proba_match_explicit_design(self):
+        rng = np.random.default_rng(7)
+        weight = np.where(rng.random(self.n) > 0.25, rng.uniform(0.5, 2.0, self.n), 0.0)
+        model = self.model(weight)
+        reg = np.where(model.penalized, 0.01, 1e-6)
+        theta = rng.normal(scale=0.3, size=model.size)
+        ranges = [(0, 23), (23, self.n)]
+        n_eff = float(weight.sum())
+        value, grad, hess = model._evaluate(theta, ranges, reg, n_eff, True)
+
+        design = model.design(self.rank, self.x)
+        u = design @ theta
+        top = u.max(axis=1)
+        exp = np.exp(u - top[:, None])
+        total = exp.sum(axis=1)
+        prob = exp / total[:, None]
+        picked = (np.arange(self.n), self.y)
+        ref_val = float(weight @ (top + np.log(total) - u[picked])) / n_eff + 0.5 * float(reg @ (theta * theta))
+        mean = np.einsum("nc,ncp->np", prob, design)
+        ref_grad = (weight @ (mean - design[picked])) / n_eff + reg * theta
+        flat = (design * np.sqrt(prob * weight[:, None])[:, :, None]).reshape(-1, model.size)
+        ref_hess = (flat.T @ flat - (mean * weight[:, None]).T @ mean) / n_eff + np.diag(reg)
+
+        self.assertAlmostEqual(value, ref_val, places=12)
+        np.testing.assert_allclose(grad, ref_grad, atol=1e-12)
+        np.testing.assert_allclose(hess, ref_hess, atol=1e-12)
+        np.testing.assert_allclose(model.proba(np.arange(self.n), theta), prob, atol=1e-12)
+
     def test_it_learns_a_clear_effect(self):
         # Buses at rank 1 drop to rank 0 when trip_boundary is 1, else stay
         n = 400

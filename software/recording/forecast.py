@@ -173,16 +173,32 @@ class Calibrator:
         # Per horizon, past examples as rows: target slot, vehicle number, rank at the origin, raw median, low and high,
         # and the observed rank at the target (read when added: fit() only uses rows whose target slot has passed).
         # Rows come in forecast time order, so their target slots never decrease. New rows wait in _new until fit().
-        self._examples = [np.empty((0, 7)) for _ in range(points)]
+        self._buf = [np.empty((64, 7), dtype=np.float64) for _ in range(points)]
+        self._count = [0] * points
         self._new: list[list[tuple]] = [[] for _ in range(points)]
         self._vehicle_numbers: dict[str, int] = {}
+        self._first_target: list[list[int]] = [[] for _ in range(points)]
+        self._cell_first_target: list[list[list[int]]] = [[[] for _ in range(top_rank + 1)] for _ in range(points)]
         self.params: list[dict | None] = [None] * points
 
     def add(self, vehicle:str, target_slots:np.ndarray, rank:float, raw:np.ndarray, observed:np.ndarray):
         """Records a raw forecast (Q x points, low/median/high) and the observed ranks of its points (NaN: unknown)."""
-        number = self._vehicle_numbers.setdefault(vehicle, len(self._vehicle_numbers))
+        number = self._vehicle_numbers.get(vehicle)
+        if number is None:
+            number = len(self._vehicle_numbers)
+            self._vehicle_numbers[vehicle] = number
+            for h in range(self.points):
+                self._first_target[h].append(sys.maxsize)
+                for cell_first in self._cell_first_target[h]:
+                    cell_first.append(sys.maxsize)
+        r_int = int(rank)
         for h in np.nonzero(np.isfinite(observed))[0]:
-            self._new[h].append((target_slots[h], number, rank, raw[MEDIAN][h], raw[LOW][h], raw[HIGH][h], observed[h]))
+            ts = int(target_slots[h])
+            self._new[h].append((ts, number, rank, raw[MEDIAN][h], raw[LOW][h], raw[HIGH][h], observed[h]))
+            if ts < self._first_target[h][number]:
+                self._first_target[h][number] = ts
+            if ts < self._cell_first_target[h][r_int][number]:
+                self._cell_first_target[h][r_int][number] = ts
 
     def fit(self, origin_slot:int):
         """Fits every horizon on its examples whose target slot is <= origin_slot (self.params[h], None: raw)."""
@@ -191,23 +207,32 @@ class Calibrator:
             if not self.settings.enabled:
                 continue
             if self._new[h]:
-                self._examples[h] = np.concatenate([self._examples[h], np.array(self._new[h], dtype=np.float64)])
+                added = np.array(self._new[h], dtype=np.float64)
+                end = self._count[h] + len(added)
+                if end > len(self._buf[h]):
+                    grown = np.empty((max(end, len(self._buf[h]) * 2), 7), dtype=np.float64)
+                    grown[:self._count[h]] = self._buf[h][:self._count[h]]
+                    self._buf[h] = grown
+                self._buf[h][self._count[h]:end] = added
+                self._count[h] = end
                 self._new[h] = []
-            examples = self._examples[h]
+            examples = self._buf[h][:self._count[h]]
             past = examples[:np.searchsorted(examples[:, 0], origin_slot, side="right")]
-            vehicle, rank, median, low, high, observed = past[:, 1:].T
-            n, buses = len(past), int(np.unique(vehicle).size)
+            n = len(past)
+            buses = sum(1 for ts in self._first_target[h] if ts <= origin_slot)
             if n < self.settings.min_points or buses < self.settings.min_buses:
                 continue
+            rank, median, low, high, observed = past[:, 2:].T
             move, happened = median - rank, observed - rank
             sxx = float((move * move).sum())
             weight = float(np.clip((move * happened).sum() / sxx, 0.0, 1.0)) if sxx > 0 else 0.0
             low_score, high_score = low - observed, observed - high
             offsets = [(conformal_offset(low_score), conformal_offset(high_score))] * (self.top + 1)
             for r in range(self.top + 1):
+                if sum(1 for ts in self._cell_first_target[h][r] if ts <= origin_slot) < self.settings.cell_min_buses:
+                    continue
                 cell = rank == r
-                if cell.sum() >= self.settings.cell_min_points and \
-                        np.unique(vehicle[cell]).size >= self.settings.cell_min_buses:
+                if cell.sum() >= self.settings.cell_min_points:
                     offsets[r] = (conformal_offset(low_score[cell]), conformal_offset(high_score[cell]))
             self.params[h] = {"examples": n, "buses": buses, "w": weight, "offsets": offsets}
 
